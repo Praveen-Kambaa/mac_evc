@@ -1,7 +1,7 @@
 import Foundation
 
 enum KeyboardSharedConfig {
-  static let appGroupIdentifier = "group.org.reactjs.native.example.evcli"
+  static let appGroupIdentifier = "group.com.type.easy"
   static let clipboardHistoryKey = "KeyboardClipboardHistory"
 
   static let keyGeminiApiKey = "geminiApiKey"
@@ -39,6 +39,21 @@ private static let builtInGeminiApiKey =
     }
     NSLog("[KeyboardSharedConfig] App group unavailable: \(appGroupIdentifier)")
     return UserDefaults.standard
+  }
+
+  static func isAppGroupAvailable() -> Bool {
+    UserDefaults(suiteName: appGroupIdentifier) != nil
+  }
+
+  static func appGroupContainerURL() -> URL? {
+    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier)
+  }
+
+  static func isAppGroupContainerWritable() -> Bool {
+    guard let container = appGroupContainerURL() else { return false }
+    let probe = container.appendingPathComponent(".write_probe")
+    defer { try? FileManager.default.removeItem(at: probe) }
+    return FileManager.default.createFile(atPath: probe.path, contents: Data("ok".utf8))
   }
 
  static func geminiApiKey() -> String {
@@ -238,7 +253,9 @@ private static let builtInGeminiApiKey =
       "micGranted": d.bool(forKey: keyMicPermissionGranted),
       "extensionHasFullAccess": d.bool(forKey: keyExtensionHasFullAccess),
       "snapshotAt": d.double(forKey: keyPermissionSnapshotAt),
-      "appGroupAvailable": UserDefaults(suiteName: appGroupIdentifier) != nil,
+      "appGroupAvailable": isAppGroupAvailable(),
+      "appGroupContainerPath": appGroupContainerURL()?.path ?? "",
+      "appGroupContainerWritable": isAppGroupContainerWritable(),
       "lastRecordingDebug": (d.string(forKey: keyLastRecordingDebug) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
     ]
   }

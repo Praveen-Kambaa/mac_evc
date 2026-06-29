@@ -74,6 +74,15 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
             return false
         }
     }
+
+    /// Runtime full-access check — avoids stale prompt states when Settings already allow access.
+    private var isFullAccessReallyGranted: Bool {
+        if #available(iOS 11.0, *) {
+            return self.hasFullAccess
+        } else {
+            return UIPasteboard.general.hasStrings
+        }
+    }
     
     // Top Banner Buttons
     private var translationButton: UIButton?
@@ -186,6 +195,7 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
         applyTheme()
         applyTranslationLayout(animated: false)
         keyboardHeightConstraint.constant = effectiveTypingHeight()
+        logExtensionConfiguration(context: "viewDidLoad")
         renderCurrentState()
     }
 
@@ -249,9 +259,10 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
 
     private func refreshPermissionState() {
         let micGranted = hasRecordPermission() || KeyboardSharedConfig.isMicrophonePermissionMarkedGranted()
-        KeyboardSharedConfig.persistPermissionSnapshot(hasFullAccess: hasFullAccess, micGranted: micGranted)
+        KeyboardSharedConfig.persistPermissionSnapshot(hasFullAccess: isFullAccessReallyGranted, micGranted: micGranted)
+        logExtensionConfiguration(context: "refreshPermissionState")
 
-        if hasFullAccess {
+        if isFullAccessReallyGranted {
             switch currentState {
             case .fullAccessPrompt:
                 currentState = .qwerty
@@ -260,12 +271,25 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
             default:
                 break
             }
-
         }
     }
 
+    private func logExtensionConfiguration(context: String) {
+        let appGroupDefaults = KeyboardSharedConfig.isAppGroupAvailable()
+        let appGroupContainer = KeyboardSharedConfig.appGroupContainerURL()?.path ?? "unavailable"
+        let containerWritable = KeyboardSharedConfig.isAppGroupContainerWritable()
+        logMic(
+            """
+            \(context)
+              fullAccess=\(isFullAccessReallyGranted) rawHasFullAccess=\(hasFullAccess)
+              micGranted=\(hasRecordPermission()) appGroupFlag=\(KeyboardSharedConfig.isMicrophonePermissionMarkedGranted())
+              appGroupDefaults=\(appGroupDefaults) container=\(appGroupContainer) writable=\(containerWritable)
+            """
+        )
+    }
+
     private func requiresFullAccess(for feature: String) -> Bool {
-        if hasFullAccess { return false }
+        if isFullAccessReallyGranted { return false }
         currentState = .fullAccessPrompt
         NSLog("[TypeEasyKeyboard] \(feature) blocked: hasFullAccess=false")
         return true
@@ -365,64 +389,37 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
         setupAudioSession()
     }
 
-    /// Warm session on load — match working reference: activate playAndRecord, never leave session deactivated.
+
+    /// Warm-up only — matches working reference exactly (no hasFullAccess guard).
+    /// Establishes the extension process as an audio consumer early so the host app
+    /// does not retain the hardware lock when startDictation() needs it.
     private func setupAudioSession() {
-        guard hasFullAccess else { return }
+        let session = AVAudioSession.sharedInstance()
+
+        try? session.setCategory(.record, mode: .measurement, options: .defaultToSpeaker)
+        try? session.setActive(true)
+        logMic("setupAudioSession warmed cat=\(session.category.rawValue) fullAccess=\(hasFullAccess)")
+    }
+
+    @discardableResult
+    private func configureAudioSessionForRecording() -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
+            // playAndRecord + measurement + duckOthers overrides host-app background audio rules.
             try session.setCategory(
                 .playAndRecord,
-                mode: .default,
-                options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+                mode: .measurement,
+                options: [.duckOthers, .defaultToSpeaker, .allowBluetooth]
             )
-            try session.setActive(true)
-            logMic("setupAudioSession OK cat=\(session.category.rawValue) mode=\(session.mode.rawValue)")
-        } catch {
-            let ns = error as NSError
-            logMic("setupAudioSession FAILED domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
-        }
-    }
-
-    /// Configure session for recording WITHOUT deactivating first — deactivation causes record()=false in extensions.
-    @discardableResult
-    private func prepareRecordingSession(recordOnly: Bool = false, allowMixing: Bool = true) -> Bool {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setPreferredSampleRate(48000)
-            try session.setPreferredIOBufferDuration(0.02)
-            if recordOnly {
-                try session.setCategory(.record, mode: .measurement, options: [])
-            } else {
-                var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
-                if allowMixing {
-                    options.insert(.mixWithOthers)
-                }
-                try session.setCategory(
-                    .playAndRecord,
-                    mode: .default,
-                    options: options
-                )
-            }
             try session.setActive(true, options: .notifyOthersOnDeactivation)
-            logAudioDiagnostics("prepareRecordingSession(recordOnly=\(recordOnly), allowMixing=\(allowMixing))")
+            let inputs = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+            logMic("configureAudioSessionForRecording OK cat=\(session.category.rawValue) mode=\(session.mode.rawValue) inputs=[\(inputs)] sampleRate=\(session.sampleRate)")
             return true
         } catch {
+            print("TypeEasy Critical: Failed to force activate Audio Session: \(error)")
             let ns = error as NSError
-            logMic("prepareRecordingSession FAILED recordOnly=\(recordOnly) allowMixing=\(allowMixing) domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
+            logMic("configureAudioSessionForRecording FAILED domain=\(ns.domain) code=\(ns.code) msg=\(error.localizedDescription)")
             return false
-        }
-    }
-
-    private func ensureBuiltInMicrophoneSelected() {
-        let session = AVAudioSession.sharedInstance()
-        guard session.currentRoute.inputs.isEmpty,
-              let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else { return }
-        do {
-            try session.setPreferredInput(builtIn)
-            logMic("ensureBuiltInMicrophoneSelected OK port=\(builtIn.portName)")
-        } catch {
-            let ns = error as NSError
-            logMic("ensureBuiltInMicrophoneSelected FAILED domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
         }
     }
 
@@ -533,52 +530,13 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
         return snapshot
     }
 
-    private func recordingDirectoryURL() -> URL {
-        if let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: KeyboardSharedConfig.appGroupIdentifier
-        ) {
-            let dir = container.appendingPathComponent("Recordings", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            return dir
-        }
-        return FileManager.default.temporaryDirectory
-    }
-
-    private func makeRecordingFileURL(ext: String) -> URL {
-        recordingDirectoryURL().appendingPathComponent("dictation_\(UUID().uuidString).\(ext)")
-    }
-
-    private func recordingSampleRate(for session: AVAudioSession = AVAudioSession.sharedInstance()) -> Double {
-        let rate = session.sampleRate
-        return rate > 0 ? rate : 48000.0
-    }
-
-    private func m4aRecordingSettings(for session: AVAudioSession) -> [String: Any] {
-        let rate = recordingSampleRate(for: session)
-        return [
-            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: rate,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 64000,
-            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-        ]
-    }
-
-    private func wavRecordingSettings(for session: AVAudioSession = AVAudioSession.sharedInstance()) -> [String: Any] {
-        [
-            AVFormatIDKey: Int(kAudioFormatLinearPCM),
-            AVSampleRateKey: recordingSampleRate(for: session),
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsBigEndianKey: false,
-        ]
-    }
-
-    @discardableResult
-    private func configureAudioSessionForRecording(recordOnly: Bool = false) -> Bool {
-        prepareRecordingSession(recordOnly: recordOnly)
-    }
+    // MARK: - Recording settings (fixed 16 kHz — matches working reference exactly)
+    private let kRecordingSettings: [String: Any] = [
+        AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+        AVSampleRateKey: 16000.0,
+        AVNumberOfChannelsKey: 1,
+        AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+    ]
 
     private func cleanupRecordingFile(at url: URL) {
         try? FileManager.default.removeItem(at: url)
@@ -624,76 +582,6 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
         aiDictateButton?.tintColor = themes[currentThemeIndex].textColor
     }
 
-    private func attemptStartRecorder(
-        useWAV: Bool,
-        recordOnlySession: Bool,
-        useAppGroup: Bool,
-        allowMixing: Bool = true
-    ) -> (Bool, String) {
-        guard prepareRecordingSession(recordOnly: recordOnlySession, allowMixing: allowMixing) else {
-            return (false, "session_config_failed")
-        }
-        ensureBuiltInMicrophoneSelected()
-        logAudioDiagnostics("attemptStartRecorder:session_ready")
-
-        let ext = useWAV ? "wav" : "m4a"
-        let url = useAppGroup ? makeRecordingFileURL(ext: ext) : FileManager.default.temporaryDirectory.appendingPathComponent("dictation.\(ext)")
-        audioFileURL = url
-        cleanupRecordingFile(at: url)
-        recordingMimeType = useWAV ? "audio/wav" : "audio/m4a"
-
-        do {
-            audioRecorder?.stop()
-            audioRecorder = nil
-
-            let session = AVAudioSession.sharedInstance()
-            let settings = useWAV ? wavRecordingSettings(for: session) : m4aRecordingSettings(for: session)
-            logMic("attemptStartRecorder settings=\(settings) url=\(url.path)")
-            let recorder = try AVAudioRecorder(url: url, settings: settings)
-            recorder.isMeteringEnabled = true
-            recorder.delegate = self
-            audioRecorder = recorder
-
-            let prepared = recorder.prepareToRecord()
-            let started = recorder.record()
-            let tag = "appGroup=\(useAppGroup) wav=\(useWAV) recordOnly=\(recordOnlySession) mix=\(allowMixing) prep=\(prepared) rec=\(started)"
-            logMic("attemptStartRecorder \(tag)")
-            logRecorderDiagnostics("attemptStartRecorder", recorder: recorder, url: url, prepared: prepared)
-            if started { return (true, tag) }
-            return (false, tag)
-        } catch {
-            let msg = "init_error \(error.localizedDescription)"
-            logMic("attemptStartRecorder \(msg)")
-            return (false, msg)
-        }
-    }
-
-    /// Tries several session/file combinations before giving up.
-    private func startDictationWithFallbacks() -> Bool {
-        let attempts: [(recordOnly: Bool, useWAV: Bool, useAppGroup: Bool, allowMixing: Bool)] = [
-            (false, true, false, true),  // playAndRecord + wav + temp
-            (false, true, false, false), // playAndRecord + wav + temp, exclusive route
-            (false, true, true, true),   // playAndRecord + wav + app group
-            (true, true, true, true),    // record-only + wav + app group
-            (false, false, false, true), // playAndRecord + m4a + temp fallback
-        ]
-
-        for attempt in attempts {
-            let (ok, tag) = attemptStartRecorder(
-                useWAV: attempt.useWAV,
-                recordOnlySession: attempt.recordOnly,
-                useAppGroup: attempt.useAppGroup,
-                allowMixing: attempt.allowMixing
-            )
-            if ok {
-                logMic("recording started via fallback \(tag) at \(audioFileURL?.path ?? "?")")
-                return true
-            }
-            lastRecordingFailureReason = tag
-        }
-        return false
-    }
-
     private func handleRecordingStartFailure(reason: String, error: Error? = nil, extra: String = "") {
         lastRecordingFailureReason = reason
         var detail = extra
@@ -709,7 +597,7 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
         isStartingRecording = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
-        if !hasFullAccess {
+        if !isFullAccessReallyGranted {
             currentState = .fullAccessPrompt
             return
         }
@@ -1103,6 +991,18 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
         let minutes = Int(audioDuration) / 60
         let seconds = Int(audioDuration) % 60
         recordingTimeLabel?.text = String(format: "%d:%02d", minutes, seconds)
+    }
+
+    private func startRecordingTimer() {
+        recordingStartTime = Date()
+        audioDuration = 0
+        recordingTimeLabel?.text = "0:00"
+        recordingTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0, target: self, selector: #selector(updateTimerLabel), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        recordingTimer = timer
+        aiDictateButton?.setImage(UIImage(systemName: "mic.fill"), for: .normal)
+        aiDictateButton?.tintColor = .systemRed
     }
     
     private func updateSuggestionButtons() {
@@ -2125,59 +2025,105 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
     @objc private func toggleDictation() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
-        if !hasFullAccess {
-            logMic("toggleDictation blocked: fullAccess=false")
+        guard isFullAccessReallyGranted else {
             currentState = .fullAccessPrompt
             return
         }
 
-        if isRecording {
-            stopDictation()
-        } else if !isStartingRecording {
-            checkPermissionAndStartDictation()
-        }
-    }
+        let session = AVAudioSession.sharedInstance()
 
-    private func checkPermissionAndStartDictation() {
-        logAudioDiagnostics("checkPermissionAndStartDictation")
-        switch currentRecordPermission() {
-        case .granted:
-            startDictation()
-        case .denied, .undetermined:
-            requestRecordPermission { [weak self] granted in
+        if !isRecording {
+            session.requestRecordPermission { [weak self] granted in
                 DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.logMic("requestRecordPermission granted=\(granted)")
-                    if granted {
-                        KeyboardSharedConfig.markMicrophonePermissionGranted()
-                        self.startDictation()
-                    } else {
-                        self.captureRecordingDebugSnapshot(reason: "mic_permission_denied")
-                        self.showMicrophonePermissionDeniedAlert()
+                    guard let self = self else { return }
+                    if !granted {
+                        self.micHelpContext = .permissionDenied
+                        self.currentState = .micPermissionPrompt
+                        return
+                    }
+
+                    KeyboardSharedConfig.markMicrophonePermissionGranted()
+                    self.refreshPermissionState()
+                    self.currentState = .qwerty
+
+                    do {
+                        try session.setCategory(
+                            .playAndRecord,
+                            mode: .measurement,
+                            options: [.duckOthers, .defaultToSpeaker, .allowBluetooth]
+                        )
+                        try session.setActive(true, options: .notifyOthersOnDeactivation)
+
+                        guard let containerURL = KeyboardSharedConfig.appGroupContainerURL() else {
+                            self.micHelpContext = .environmentLimited
+                            self.captureRecordingDebugSnapshot(
+                                reason: "app_group_container_unavailable",
+                                extra: "group=\(KeyboardSharedConfig.appGroupIdentifier)"
+                            )
+                            self.currentState = .micPermissionPrompt
+                            print("Error: Could not locate \(KeyboardSharedConfig.appGroupIdentifier) container")
+                            return
+                        }
+
+                        let fileURL = containerURL.appendingPathComponent("dictation.m4a")
+                        try? FileManager.default.removeItem(at: fileURL)
+                        self.audioFileURL = fileURL
+                        self.recordingMimeType = "audio/m4a"
+
+                        let settings: [String: Any] = [
+                            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                            AVSampleRateKey: 16000.0,
+                            AVNumberOfChannelsKey: 1,
+                            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+                        ]
+
+                        self.audioRecorder?.stop()
+                        self.audioRecorder = try AVAudioRecorder(url: fileURL, settings: settings)
+                        self.audioRecorder?.delegate = self
+                        self.audioRecorder?.prepareToRecord()
+
+                        if self.audioRecorder?.record() == true {
+                            self.isRecording = true
+                            self.updateBannerVisibility()
+                            self.startRecordingTimer()
+                            print("Recording successfully started inside \(KeyboardSharedConfig.appGroupIdentifier) container!")
+                        } else {
+                            print("Recording engine failed to kick off (.record() returned false)")
+                            self.handleRecordingStartFailure(reason: "record_returned_false")
+                        }
+                    } catch {
+                        print("Failed setting up native audio session contexts: \(error)")
+                        self.handleRecordingStartFailure(reason: "recorder_init", error: error)
                     }
                 }
             }
+        } else {
+            audioRecorder?.stop()
+            isRecording = false
+            updateBannerVisibility()
+            recordingTimer?.invalidate()
+            recordingTimer = nil
+            isStartingRecording = false
+            displayLink?.invalidate()
+            displayLink = nil
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            aiDictateButton?.setImage(UIImage(systemName: "mic"), for: .normal)
+            aiDictateButton?.tintColor = themes[currentThemeIndex].textColor
+            print("Recording stopped. File saved to: \(audioFileURL?.path ?? "Unknown path")")
+
+            if let url = audioFileURL {
+                let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+                let elapsed = recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
+                recordingStartTime = nil
+
+                if fileSize > 200 && elapsed >= 0.4 {
+                    transcribeRecording(fileURL: url)
+                } else {
+                    cleanupRecordingFile(at: url)
+                    resetMicIcon()
+                }
+            }
         }
-    }
-
-    /// Inline keyboard capture path. Start with PCM/WAV because AAC/M4A can prepare successfully
-    /// inside a keyboard extension and still fail at record() on some active routes.
-    private func startDictation() {
-        guard !isRecording, !isStartingRecording else { return }
-        isStartingRecording = true
-        logAudioDiagnostics("startDictation:enter")
-
-        ensureBuiltInMicrophoneSelected()
-        if startDictationWithFallbacks() {
-            beginRecordingUI()
-            return
-        }
-
-        let session = AVAudioSession.sharedInstance()
-        handleRecordingStartFailure(
-            reason: "record_returned_false",
-            extra: "sampleRate=\(session.sampleRate) url=\(audioFileURL?.path ?? "none") lastAttempt=\(lastRecordingFailureReason)"
-        )
     }
 
     private func stopDictation() {
@@ -2733,9 +2679,9 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         refreshPermissionState()
 
-        if hasFullAccess {
+        if isFullAccessReallyGranted {
             currentState = .qwerty
-            checkPermissionAndStartDictation()
+            toggleDictation()
         } else {
             UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
         }
@@ -2756,13 +2702,26 @@ class KeyboardViewController: UIInputViewController, AVAudioRecorderDelegate, UI
     }
     
     private func getGeminiAPIKey() -> String {
-        KeyboardSharedConfig.geminiApiKey()
+        if let sharedDefaults = UserDefaults(suiteName: KeyboardSharedConfig.appGroupIdentifier),
+           let key = sharedDefaults.string(forKey: "geminiApiKey"),
+           !key.isEmpty {
+            return key
+        }
+        return KeyboardSharedConfig.geminiApiKey()
     }
-    
+
     @objc private func openDictateInHostApp() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        if let url = URL(string: "typeeasy://dictate") {
-            openURLWithResponderChain(url: url)
-        }
+        guard let url = URL(string: "typeeasy://dictate") else { return }
+
+        // Attempt 1: Official NSExtensionContext open URL (requires Full Access)
+        self.extensionContext?.open(url, completionHandler: { success in
+            if !success {
+                NSLog("[TypeEasyKeyboard] NSExtensionContext.open failed, trying responder chain fallback")
+                DispatchQueue.main.async {
+                    self.openURLWithResponderChain(url: url)
+                }
+            }
+        })
     }
 }

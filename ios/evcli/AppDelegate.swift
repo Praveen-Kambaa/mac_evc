@@ -44,6 +44,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
   private func releaseSharedAudioSession() {
     let session = AVAudioSession.sharedInstance()
+    // Switch to .ambient first: this forces iOS to stop any active AVAudioRecorder/AVAudioEngine
+    // that the React Native audio modules may have started. Without this, setActive(false) silently
+    // fails while a recorder is live — the session stays active and blocks the keyboard extension.
+    try? session.setCategory(.ambient)
     try? session.setActive(false, options: .notifyOthersOnDeactivation)
   }
 

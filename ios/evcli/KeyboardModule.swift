@@ -168,6 +168,28 @@ class KeyboardModule: NSObject {
     resolve(false)
   }
 
+  /// Checks if the keyboard extension has Full Access (Open Access) granted.
+  @objc
+  func isOpenAccessGranted(
+    _ resolve: RCTPromiseResolveBlock,
+    rejecter reject: RCTPromiseRejectBlock
+  ) {
+    if let sharedDefaults = UserDefaults(suiteName: KeyboardSharedConfig.appGroupIdentifier) {
+      let testKey = "test_full_access_write"
+      let testValue = Date().timeIntervalSince1970
+      sharedDefaults.set(testValue, forKey: testKey)
+      let success = sharedDefaults.synchronize()
+      if success && sharedDefaults.double(forKey: testKey) == testValue {
+        sharedDefaults.removeObject(forKey: testKey)
+        sharedDefaults.synchronize()
+        resolve(true)
+        return
+      }
+    }
+    let hasSnapshotAccess = KeyboardSharedConfig.extensionReportsFullAccess()
+    resolve(hasSnapshotAccess)
+  }
+
   /// Required by React Native — marks methods as available on the main queue.
   @objc
   static func requiresMainQueueSetup() -> Bool {
