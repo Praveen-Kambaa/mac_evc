@@ -1,0 +1,23 @@
+diff --git a/node_modules/@react-native-community/cli-tools/build/launchPackager.command b/node_modules/@react-native-community/cli-tools/build/launchPackager.command
+index 2e35879..3155533 100755
+--- a/node_modules/@react-native-community/cli-tools/build/launchPackager.command
++++ b/node_modules/@react-native-community/cli-tools/build/launchPackager.command
+@@ -4,7 +4,17 @@ THIS_DIR=$(cd -P "$(dirname "$(readlink "${BASH_SOURCE[0]}" || echo "${BASH_SOUR
+ 
+ source "$THIS_DIR/.packager.env"
+ cd "$PROJECT_ROOT"
+-"$REACT_NATIVE_PATH/cli.js" start --port $RCT_METRO_PORT
++
++# React Native 0.84+ requires Node 22+. Use nvm + .nvmrc when the system default is older.
++export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
++if [ -s "$NVM_DIR/nvm.sh" ]; then
++  . "$NVM_DIR/nvm.sh"
++  if [ -f "$PROJECT_ROOT/.nvmrc" ]; then
++    nvm use >/dev/null 2>&1 || true
++  fi
++fi
++
++node "$REACT_NATIVE_PATH/cli.js" start --port $RCT_METRO_PORT
+ 
+ if [[ -z "$CI" ]]; then
+   echo "Process terminated. Press <enter> to close the window"
